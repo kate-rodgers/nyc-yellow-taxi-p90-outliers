@@ -1,0 +1,73 @@
+TOKEN read_taxi READ
+
+DESCRIPTION >
+    Per-month summary of the NYC Yellow Taxi p90 distance analysis (calendar
+    2025). Returns one row per month: the p90 trip_distance threshold over the
+    valid base (trip_distance > 0), the count of trips over that threshold, the
+    percentage, and min/max distance. This is the lightweight "summary table"
+    companion to trips_over_p90 (the secondary ask in the client's Q3).
+
+    Two-node design: node 1 computes the per-month p90 (one aggregate per month);
+    node 2 joins each trip back to its month's threshold (a joined column, NOT a
+    nested aggregate) and counts. ClickHouse forbids an aggregate inside another
+    aggregate, which is why the threshold can't be inlined into countIf.
+
+    p90 uses quantileExactInclusive (exact, interpolated, R-7/Type-7) — matches
+    the DuckDB quantile_cont values reported in the README. Scope is restricted
+    to calendar-2025 pickups so the ~214 stray out-of-2025 rows do not create
+    extra month buckets.
+
+    Parameters:
+      percentile  Float64  default 0.9   cutoff (0..1); injected into the
+                                         ClickHouse quantile level via templating
+                                         (level must be a literal).
+      base        String   default valid 'valid' (trip_distance > 0, the
+                                         documented threshold base) or 'all'
+                                         (every row).
+      month       Int32    optional      restrict to one month as YYYYMM (e.g.
+                                         202503) to prune to a single partition
+                                         on the Free plan (0.25 vCPU / 10s). The
+                                         all-months summary joins ~47M rows and
+                                         may approach the time limit.
+
+NODE monthly_thresholds
+SQL >
+    %
+    SELECT
+        toStartOfMonth(tpep_pickup_datetime) AS trip_month,
+        quantileExactInclusive({{Float64(percentile, 0.9)}})(trip_distance) AS p90_distance
+    FROM yellow_taxi_trips
+    WHERE toYear(tpep_pickup_datetime) = 2025
+      {% if String(base, 'valid') == 'valid' %}
+      AND trip_distance > 0
+      {% end %}
+      {% if defined(month) %}
+      AND toYYYYMM(tpep_pickup_datetime) = {{Int32(month)}}
+      {% end %}
+    GROUP BY trip_month
+
+NODE summary_by_month
+SQL >
+    %
+    SELECT
+        toStartOfMonth(t.tpep_pickup_datetime)                  AS trip_month,
+        count()                                                 AS trips_in_base,
+        any(th.p90_distance)                                    AS p90_distance,
+        countIf(t.trip_distance > th.p90_distance)              AS trips_over_p90,
+        round(100.0 * trips_over_p90 / trips_in_base, 3)        AS pct_over_p90,
+        min(t.trip_distance)                                    AS min_distance,
+        max(t.trip_distance)                                    AS max_distance
+    FROM yellow_taxi_trips AS t
+    INNER JOIN monthly_thresholds AS th
+        ON toStartOfMonth(t.tpep_pickup_datetime) = th.trip_month
+    WHERE toYear(t.tpep_pickup_datetime) = 2025
+      {% if String(base, 'valid') == 'valid' %}
+      AND t.trip_distance > 0
+      {% end %}
+      {% if defined(month) %}
+      AND toYYYYMM(t.tpep_pickup_datetime) = {{Int32(month)}}
+      {% end %}
+    GROUP BY trip_month
+    ORDER BY trip_month
+
+TYPE endpoint

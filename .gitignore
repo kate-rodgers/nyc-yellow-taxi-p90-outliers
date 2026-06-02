@@ -1,0 +1,32 @@
+# ── Secrets — HARD GATE (public repo) ─────────────────────────────────────────
+# Tinybird auth: .tinyb holds the `tb login` token — never commit it (R13).
+.tinyb
+# Environment / token files
+.env
+.env.*
+*.env
+*token*
+*secret*
+*credentials*
+
+# ── Large data — keep OUT of git ──────────────────────────────────────────────
+# The 12 x 2025 Parquet files (~760 MB) are downloaded from the public TLC URL
+# by scripts/reproduce.sh — never committed. No Git LFS.
+*.parquet
+
+# ── Python / local tooling ────────────────────────────────────────────────────
+.venv/
+venv/
+__pycache__/
+*.pyc
+.hypothesis/
+.pytest_cache/
+
+# ── Tinybird local build artifacts ────────────────────────────────────────────
+.tb/
+.tinybird/
+
+# ── OS / editor ───────────────────────────────────────────────────────────────
+.DS_Store
+.vscode/
+.idea/

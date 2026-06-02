@@ -1,0 +1,108 @@
+TOKEN read_taxi READ
+
+DESCRIPTION >
+    The primary deliverable: full NYC Yellow Taxi trip records whose
+    trip_distance exceeds the 90th percentile for that trip's calendar month
+    (2025). Returns every source column per qualifying row, plus the
+    data-quality flag columns (see §5 of the README) and the monthly threshold
+    each row was compared against.
+
+    Design (see README §3):
+      - Per-MONTH p90 (seasonal); thresholds computed over the valid base
+        (trip_distance > 0) with quantileExactInclusive (exact, interpolated,
+        R-7/Type-7 — matches the DuckDB quantile_cont values in README §7).
+      - "All the trips" is ~4.7M rows; returned PAGINATED (limit/offset),
+        ordered by trip_distance DESC for stable paging. For a complete extract
+        use the S3 Sink / tb datasource export (README §8).
+      - FLAG, don't clean: error flags are reported as columns, never used to
+        drop rows from the p90 base.
+
+    Parameters:
+      percentile  Float64  default 0.9    cutoff (0..1). Injected into the
+                                          ClickHouse quantile level via
+                                          templating (level must be a literal).
+      month       Int32    optional       restrict to one month as YYYYMM, e.g.
+                                          202503. RECOMMENDED on the Free plan
+                                          (0.25 vCPU / 10s): it prunes to one
+                                          partition (~3.5-4.6M rows) so the exact
+                                          quantile + scan fits the time limit.
+                                          Omitting it scans all 12 months and may
+                                          time out on Free.
+      base        String   default valid  which rows are returned:
+                                            valid  -> trips over their month's
+                                                      p90 (trip_distance > 0)
+                                            all    -> trips over p90, no validity
+                                                      filter
+                                            anomalies -> rows with ANY data-
+                                                      quality flag set (the
+                                                      investigation lens; not
+                                                      restricted to p90)
+      limit       Int32    default 1000   page size
+      offset      Int32    default 0      page offset
+
+NODE monthly_thresholds
+SQL >
+    %
+    SELECT
+        toStartOfMonth(tpep_pickup_datetime) AS trip_month,
+        quantileExactInclusive({{Float64(percentile, 0.9)}})(trip_distance) AS p90_distance
+    FROM yellow_taxi_trips
+    WHERE toYear(tpep_pickup_datetime) = 2025
+      AND trip_distance > 0
+      {% if defined(month) %}
+      AND toYYYYMM(tpep_pickup_datetime) = {{Int32(month)}}
+      {% end %}
+    GROUP BY trip_month
+
+NODE outlier_trips
+SQL >
+    %
+    SELECT
+        t.* EXCEPT (rn),
+        th.p90_distance AS monthly_p90_threshold
+    FROM
+    (
+        SELECT
+            *,
+            -- data-quality flags (provable facts; interpretations live in the README)
+            toUInt8(trip_distance = 0)                                          AS is_zero_distance,
+            toUInt8(trip_distance < 0)                                          AS is_negative_distance,
+            toUInt8(trip_distance = 0 AND total_amount > 0)                     AS is_zero_distance_with_charge,
+            toUInt8(total_amount < 0 OR ifNull(fare_amount, 0) < 0)             AS is_negative_amount,
+            toUInt8(tpep_pickup_datetime IS NULL OR tpep_dropoff_datetime IS NULL) AS has_null_key_field,
+            toUInt8(toYear(tpep_pickup_datetime) <> 2025)                       AS is_out_of_scope,
+            toUInt8(tpep_dropoff_datetime <= tpep_pickup_datetime)              AS is_nonpositive_duration,
+            toUInt8(trip_distance > 300)                                        AS is_extreme_distance,
+            toUInt8(
+                dateDiff('second', tpep_pickup_datetime, tpep_dropoff_datetime) > 0
+                AND trip_distance
+                    / (dateDiff('second', tpep_pickup_datetime, tpep_dropoff_datetime) / 3600.0) > 100
+            )                                                                   AS is_implausible_speed,
+            0 AS rn  -- placeholder kept out of output via EXCEPT
+        FROM yellow_taxi_trips
+        WHERE toYear(tpep_pickup_datetime) = 2025
+          {% if defined(month) %}
+          AND toYYYYMM(tpep_pickup_datetime) = {{Int32(month)}}
+          {% end %}
+    ) AS t
+    INNER JOIN monthly_thresholds th
+        ON toStartOfMonth(t.tpep_pickup_datetime) = th.trip_month
+    WHERE
+        {% if String(base, 'valid') == 'anomalies' %}
+        -- investigation lens: any data-quality flag set (not restricted to p90)
+        (t.is_zero_distance OR t.is_negative_distance OR t.is_zero_distance_with_charge
+         OR t.is_negative_amount OR t.has_null_key_field OR t.is_out_of_scope
+         OR t.is_nonpositive_duration OR t.is_extreme_distance OR t.is_implausible_speed) = 1
+        {% elif String(base, 'valid') == 'all' %}
+        -- trips over their month's p90, no extra validity filter
+        t.trip_distance > th.p90_distance
+        {% else %}
+        -- valid (default): trips over their month's p90, valid distance only
+        t.trip_distance > th.p90_distance
+        AND t.trip_distance > 0
+        {% end %}
+    ORDER BY t.trip_distance DESC
+    LIMIT {{Int32(limit, 1000)}}
+    OFFSET {{Int32(offset, 0)}}
+
+TYPE endpoint

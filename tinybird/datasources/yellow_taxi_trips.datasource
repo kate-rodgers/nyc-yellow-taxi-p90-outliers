@@ -1,0 +1,52 @@
+# yellow_taxi_trips.datasource
+# NYC Yellow Taxi trip records, calendar year 2025 (12 monthly Parquet files).
+# Source: NYC TLC (https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page)
+#
+# Schema reconciles THREE sources (do not blindly re-run analyze over this):
+#   1. `tb datasource analyze` inferred ClickHouse types (2026-06-01).
+#   2. Verified column casing — `Airport_fee` (capital A), NOT the dictionary's
+#      lowercase `airport_fee` (Phase 0.2 / Issue #11). CH names are case-sensitive.
+#   3. Nullability from DuckDB Q8 (Phase 0.4 / Issue #14) — analyze reported
+#      EVERY column nullable=false, but `RatecodeID` (and 4 others) have ~11.6M
+#      NULLs. A non-nullable declaration on a null column QUARANTINES those rows
+#      and silently shrinks the p90 base. So we override:
+#        Nullable(): 5 confirmed-null (passenger_count, RatecodeID,
+#          store_and_fwd_flag, congestion_surcharge, Airport_fee) + 7 unconfirmed
+#          (PULocationID, DOLocationID, fare_amount, extra, mta_tax, tip_amount,
+#          tolls_amount) — Nullable is always quarantine-safe.
+#        Non-nullable (confirmed 0 nulls): VendorID, tpep_pickup_datetime,
+#          tpep_dropoff_datetime, trip_distance, payment_type,
+#          improvement_surcharge, total_amount, cbd_congestion_fee.
+#
+# trip_distance is Float64 (analyze suggested Float32). The source Parquet stores
+# it as DOUBLE (Phase 0.2 DESCRIBE); it is the analysis column whose p90 must
+# match the DuckDB pre-analysis (Issue #16 gate). Float64 = lossless from source,
+# zero precision risk. Monetary/fee columns keep Float32 (ample for 2-decimal
+# currency, storage-efficient). Parquet ingestion maps by the json: path, so
+# column ORDER here is cosmetic — kept in TLC data-dictionary order for clarity.
+
+SCHEMA >
+    `VendorID` Int16 `json:$.VendorID`,
+    `tpep_pickup_datetime` DateTime `json:$.tpep_pickup_datetime`,
+    `tpep_dropoff_datetime` DateTime `json:$.tpep_dropoff_datetime`,
+    `passenger_count` Nullable(Int16) `json:$.passenger_count`,
+    `trip_distance` Float64 `json:$.trip_distance`,
+    `RatecodeID` Nullable(Int16) `json:$.RatecodeID`,
+    `store_and_fwd_flag` Nullable(String) `json:$.store_and_fwd_flag`,
+    `PULocationID` Nullable(Int16) `json:$.PULocationID`,
+    `DOLocationID` Nullable(Int16) `json:$.DOLocationID`,
+    `payment_type` Int16 `json:$.payment_type`,
+    `fare_amount` Nullable(Float32) `json:$.fare_amount`,
+    `extra` Nullable(Float32) `json:$.extra`,
+    `mta_tax` Nullable(Float32) `json:$.mta_tax`,
+    `tip_amount` Nullable(Float32) `json:$.tip_amount`,
+    `tolls_amount` Nullable(Float32) `json:$.tolls_amount`,
+    `improvement_surcharge` Float32 `json:$.improvement_surcharge`,
+    `total_amount` Float32 `json:$.total_amount`,
+    `congestion_surcharge` Nullable(Float32) `json:$.congestion_surcharge`,
+    `Airport_fee` Nullable(Float32) `json:$.Airport_fee`,
+    `cbd_congestion_fee` Float32 `json:$.cbd_congestion_fee`
+
+ENGINE "MergeTree"
+ENGINE_PARTITION_KEY "toYYYYMM(tpep_pickup_datetime)"
+ENGINE_SORTING_KEY "tpep_pickup_datetime, trip_distance"
